@@ -1,4 +1,4 @@
-"""Shorts "histoire + choix moral" en manga noir et blanc.
+"""Shorts "histoire + choix moral" en manga couleur.
 
 Pipeline : Gemini (scénario) -> Pollinations (images) -> edge-tts (voix)
            -> FFmpeg (montage vertical 9:16) -> Telegram (envoi).
@@ -33,10 +33,34 @@ GEMINI_MODELS = [
     if m.strip()
 ]
 POLLINATIONS_API_KEY = os.environ.get("POLLINATIONS_API_KEY", "")
+# Autre fournisseur que Gemini (tout service « compatible OpenAI » : Groq, Mistral, OpenRouter...).
+# Chaque service est essayé à son tour si le précédent échoue ou n'a plus de quota.
+# Ordre d'essai : Gemini, puis LLM_*, puis LLM2_* (si leurs clés sont renseignées).
+IMAGES_PER_SCENE = max(1, min(2, int(os.environ.get("IMAGES_PER_SCENE", "2"))))
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 VIDEOS_PER_RUN = int(os.environ.get("VIDEOS_PER_RUN", "3"))
-VOICE = os.environ.get("TTS_VOICE", "fr-FR-HenriNeural")
+VOICE = os.environ.get("TTS_VOICE", "fr-FR-HenriNeural")  # voix du narrateur
+
+
+def _pool(name, default):
+    return [v.strip() for v in os.environ.get(name, default).split(",") if v.strip()]
+
+
+# Voix attribuées aux personnages selon leur genre (listes séparées par des virgules).
+VOICES_M = _pool("VOICES_MALE", "fr-BE-GerardNeural,fr-FR-RemyMultilingualNeural")
+VOICES_F = _pool("VOICES_FEMALE", "fr-FR-DeniseNeural,fr-FR-VivienneMultilingualNeural,fr-BE-CharlineNeural")
+VOICES_C = _pool("VOICES_CHILD", "fr-FR-EloiseNeural")
+NARRATOR = "Narrateur"
+SHOT_NEXT = {"wide": "full", "full": "medium", "medium": "low", "low": "full", "closeup": "medium"}
+SHOTS = {
+    "wide": "extreme wide establishing shot, vast dramatic environment, small figures in the scene, full background visible",
+    "full": "full body shot, dynamic action pose, whole bodies visible from head to feet, detailed background, motion",
+    "medium": "medium shot, characters visible from the waist up, expressive pose, environment visible behind",
+    "low": "dramatic low angle shot looking up at the character, full figure, towering composition",
+    "closeup": "close-up on the face, intense emotion",
+}
+GAP = 0.3  # silence entre deux répliques (secondes)
 LANGUAGE = os.environ.get("LANGUAGE", "français")
 FOOTER = os.environ.get("FOOTER_TEXT", "A ou B ? Dis-le en commentaire")
 
@@ -48,9 +72,9 @@ OUT = Path("output")
 HISTORY = Path("history.json")
 
 STYLE = (
-    "black and white manga panel, dark fantasy seinen style, heavy ink hatching, "
-    "high contrast, dramatic shadows, detailed linework, gritty atmosphere, "
-    "monochrome, no color, no text, no speech bubbles, vertical composition"
+    "dark fantasy seinen manga illustration, rich saturated colors, dramatic cinematic lighting, "
+    "heavy ink linework and hatching, detailed, gritty atmosphere, no text, no speech bubbles, "
+    "vertical composition"
 )
 
 # Axes de variété : chaque short tire un univers, une forme de récit et un dilemme différents.
@@ -85,7 +109,7 @@ MORALS = [
 ]
 
 PROMPT = """Tu es scénariste de shorts verticaux (environ 50 secondes) : des histoires de dark fantasy \
-avec un dilemme moral à la fin.
+avec plusieurs personnages qui se parlent, et un dilemme moral à la fin.
 Langue : __LANG__.
 Univers imposé : __SETTING__
 Forme du récit imposée : __STRUCTURE__
@@ -94,17 +118,34 @@ Histoires déjà faites (ne pas répéter, ni les thèmes ni les titres) : __HIS
 
 Règles :
 - Personnages, lieux et objets 100 % originaux. Ne cite aucune œuvre, marque ou personnage existant.
-- Exactement 6 scènes. Narration de 20 à 30 mots par scène, phrases courtes, ton sombre et immersif.
-- Première phrase = accroche forte. La noirceur vient des choix et des conséquences, pas de gore gratuit.
-- La dernière scène pose le dilemme moral à voix haute, sans bonne réponse évidente.
+- 2 à 4 personnages nommés (noms originaux, courts, faciles à prononcer) qui se parlent. Le narrateur s'appelle exactement "Narrateur".
+- Exactement 6 scènes. Chaque scène a 2 à 4 répliques courtes, 25 à 35 mots en tout. Une seule personne parle par réplique.
+- Les répliques sont lues à voix haute : pas de didascalies, pas de guillemets, pas de nom du personnage dans le texte.
+- Première réplique = accroche forte. La noirceur vient des choix et des conséquences, pas de gore gratuit.
+- La dernière scène pose le dilemme moral, sans bonne réponse évidente.
+- "mood" de la scène : "calm", "tense" ou "action" (sert à animer l'image).
+- "shot" de la scène (cadrage de l'image) : "wide" (plan large, décor immense), "full" (personnages en pied en pleine action),
+  "medium" (plan moyen), "low" (contre-plongée dramatique) ou "closeup" (visage). Varie les cadrages : au plus 1 "closeup" dans
+  toute l'histoire, jamais deux plans identiques d'affilée, au moins 2 "wide" et 2 "full".
+- "image_prompt" décrit l'ACTION et le DÉCOR (lieu, lumière, gestes, mouvement), pas seulement des visages.
+- "image_prompt_2" montre la MÊME scène quelques secondes plus tard : l'action a avancé (autre geste, autre expression).
 - Pas de contenu sexuel.
 
 Réponds uniquement avec ce JSON :
 {
   "title": "titre court et intrigant",
-  "character_sheet": "description visuelle EN ANGLAIS des personnages principaux (âge, visage, cheveux, vêtements, signe distinctif), réutilisée à l'identique pour garder le même look",
+  "characters": [
+    {"name": "Prénom", "gender": "m ou f ou child", "look": "description visuelle EN ANGLAIS (âge, visage, cheveux, vêtements, signe distinctif), toujours identique"}
+  ],
   "scenes": [
-    {"narration": "texte lu à voix haute", "image_prompt": "description visuelle EN ANGLAIS de la case (cadrage, action, décor)"}
+    {
+      "mood": "calm",
+      "shot": "wide",
+      "image_prompt": "description visuelle EN ANGLAIS de la case (cadrage, action, décor), sans nom de personnage",
+      "image_prompt_2": "la même scène un instant plus tard, EN ANGLAIS, sans nom de personnage",
+      "present": ["Prénom"],
+      "lines": [{"speaker": "Narrateur ou Prénom", "text": "texte lu à voix haute"}]
+    }
   ],
   "dilemma": {"question": "question finale courte", "option_a": "choix A court", "option_b": "choix B court"},
   "description": "description courte pour la vidéo",
@@ -123,7 +164,7 @@ FONT_CANDIDATES = [
 # --------------------------------------------------------------------------
 # 1. Scénario (LLM)
 # --------------------------------------------------------------------------
-def ask_llm(prompt):
+def ask_gemini(prompt):
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 1.1, "responseMimeType": "application/json"},
@@ -139,8 +180,7 @@ def ask_llm(prompt):
                     break  # modèle suivant
                 if r.status_code == 429:
                     errors.append(f"{model} : quota atteint (429)")
-                    time.sleep(20 * (attempt + 1))
-                    continue
+                    break  # modèle suivant, puis autre fournisseur
                 if not r.ok:
                     errors.append(f"{model} : erreur {r.status_code} {r.text[:300]}")
                     break
@@ -154,12 +194,84 @@ def ask_llm(prompt):
     raise RuntimeError("Gemini a échoué : " + " | ".join(errors[-6:]))
 
 
+def parse_json(text):
+    text = text.strip()
+    m = re.search(r"\{.*\}", text, re.S)
+    return json.loads(m.group(0) if m else text)
+
+
+def ask_openai_compatible(prompt, base, key, model):
+    url = f"{base}/chat/completions"
+    headers = {"Authorization": f"Bearer {key}"}
+    errors = []
+    for json_mode in (True, False):  # certains services refusent le mode JSON : on réessaie sans
+        body = {"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 1.0}
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
+        for attempt in range(2):
+            try:
+                r = requests.post(url, headers=headers, json=body, timeout=180)
+                if r.status_code == 429:
+                    errors.append("quota atteint (429)")
+                    time.sleep(20)
+                    continue
+                if not r.ok:
+                    errors.append(f"erreur {r.status_code} {r.text[:300]}")
+                    break
+                data = parse_json(r.json()["choices"][0]["message"]["content"])
+                print(f"  modèle utilisé : {model}")
+                return data[0] if isinstance(data, list) else data
+            except Exception as e:  # noqa: BLE001
+                errors.append(str(e))
+                time.sleep(5)
+    try:  # aide au diagnostic : liste des modèles proposés par le service
+        ids = [m["id"] for m in requests.get(f"{base}/models", headers=headers, timeout=30).json()["data"]]
+        errors.append("modèles disponibles : " + ", ".join(ids[:40]))
+    except Exception:  # noqa: BLE001
+        pass
+    raise RuntimeError(" | ".join(errors[-5:]))
+
+
+def llm_providers():
+    """Liste ordonnée des IA à essayer : Gemini, puis LLM_*, puis LLM2_*."""
+    providers = []
+    if GEMINI_API_KEY:
+        providers.append(("Gemini", ask_gemini))
+    for tag in ("LLM", "LLM2"):
+        base = os.environ.get(f"{tag}_BASE_URL", "").strip().rstrip("/")
+        key = os.environ.get(f"{tag}_API_KEY", "").strip()
+        model = os.environ.get(f"{tag}_MODEL", "").strip()
+        if base and key and model:
+            providers.append(
+                (f"{tag} ({model})", lambda p, b=base, k=key, m=model: ask_openai_compatible(p, b, k, m))
+            )
+    return providers
+
+
+def ask_llm(prompt):
+    providers = llm_providers()
+    if not providers:
+        raise RuntimeError("Aucune IA configurée : ajoute GEMINI_API_KEY ou LLM_API_KEY, LLM_BASE_URL et LLM_MODEL.")
+    errors = []
+    for name, fn in providers:
+        try:
+            return fn(prompt)
+        except Exception as e:  # noqa: BLE001
+            print(f"  {name} indisponible, on passe à la suivante : {str(e)[:200]}", file=sys.stderr)
+            errors.append(f"{name} : {str(e)[:200]}")
+    raise RuntimeError("Aucune IA n'a répondu : " + " || ".join(errors))
+
+
 def story_is_valid(s):
     try:
         return (
             len(s["scenes"]) >= 4
-            and all(sc["narration"] and sc["image_prompt"] for sc in s["scenes"])
-            and s["character_sheet"]
+            and len(s["characters"]) >= 1
+            and all(c["name"] and c["look"] for c in s["characters"])
+            and all(
+                sc["image_prompt"] and sc["lines"] and all(ln["speaker"] and ln["text"] for ln in sc["lines"])
+                for sc in s["scenes"]
+            )
             and s["title"]
             and s["dilemma"]["question"]
             and s["dilemma"]["option_a"]
@@ -167,6 +279,42 @@ def story_is_valid(s):
         )
     except (KeyError, TypeError):
         return False
+
+
+def normalize_story(story):
+    chars, seen = [], set()
+    for c in story["characters"]:
+        name = str(c["name"]).strip()
+        if not name or name.lower() in ("narrateur", "narrator") or name in seen:
+            continue
+        seen.add(name)
+        chars.append({"name": name, "gender": str(c.get("gender", "m")).strip().lower(), "look": c["look"]})
+    story["characters"] = chars
+    lookup = {c["name"].lower(): c["name"] for c in chars}
+    for sc in story["scenes"]:
+        for ln in sc["lines"]:
+            ln["speaker"] = lookup.get(str(ln["speaker"]).strip().lower(), NARRATOR)
+            ln["text"] = str(ln["text"]).strip()
+        sc["present"] = [lookup[str(p).strip().lower()] for p in sc.get("present", []) if str(p).strip().lower() in lookup]
+        sc["mood"] = sc.get("mood") if sc.get("mood") in ("calm", "tense", "action") else "calm"
+        sc["shot"] = sc.get("shot") if sc.get("shot") in SHOTS else "medium"
+        sc["image_prompt_2"] = str(sc.get("image_prompt_2") or sc["image_prompt"]).strip()
+    return story
+
+
+def assign_voices(story):
+    """Un narrateur + une voix par personnage (voix et hauteur variées pour les distinguer)."""
+    voices = {NARRATOR: (VOICE, "-5%", "+0Hz")}
+    pools = {"m": VOICES_M, "f": VOICES_F, "child": VOICES_C}
+    used = {"m": 0, "f": 0, "child": 0}
+    for c in story["characters"]:
+        g = c["gender"] if c["gender"] in pools else "m"
+        pool = pools[g]
+        k = used[g]
+        used[g] += 1
+        pitch = ["+0Hz", "-8Hz", "+8Hz"][(k // len(pool)) % 3]
+        voices[c["name"]] = (pool[k % len(pool)], "+0%", pitch)
+    return voices
 
 
 def generate_story(history, setting, structure, moral):
@@ -180,12 +328,12 @@ def generate_story(history, setting, structure, moral):
     for _ in range(3):
         story = ask_llm(prompt)
         if story_is_valid(story):
-            return story
+            return normalize_story(story)
     raise RuntimeError("Le LLM n'a pas renvoyé un scénario valide.")
 
 
 # --------------------------------------------------------------------------
-# 2. Images (noir et blanc forcé)
+# 2. Images (couleur)
 # --------------------------------------------------------------------------
 _last_image_call = 0.0
 
@@ -225,18 +373,18 @@ def make_image(prompt, seed, path):
     raise RuntimeError("Impossible de générer l'image.")
 
 
-def to_manga_bw(src, dst):
-    img = Image.open(src).convert("L")
-    img = ImageOps.autocontrast(img, cutoff=2)
+def prepare_image(src, dst):
+    img = Image.open(src).convert("RGB")
+    img = ImageOps.autocontrast(img, cutoff=1)
     img = ImageOps.fit(img, (W, H), Image.LANCZOS)
-    img.convert("RGB").save(dst)
+    img.save(dst)
 
 
 # --------------------------------------------------------------------------
 # 3. Voix et sous-titres
 # --------------------------------------------------------------------------
-async def tts(text, path):
-    await edge_tts.Communicate(text, VOICE, rate="-5%").save(str(path))
+async def tts(text, path, voice=None, rate="-5%", pitch="+0Hz"):
+    await edge_tts.Communicate(text, voice or VOICE, rate=rate, pitch=pitch).save(str(path))
 
 
 def audio_duration(path):
@@ -244,6 +392,39 @@ def audio_duration(path):
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)]
     )
     return float(out)
+
+
+def build_scene_audio(lines, voices, work, i):
+    """Une réplique = un fichier voix. Renvoie (audio de la scène, [(début, fin) par réplique], durée)."""
+    sil = work / "silence.mp3"
+    if not sil.exists():
+        subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
+             "-t", str(GAP), "-c:a", "libmp3lame", str(sil)],
+            check=True,
+        )
+    files, timings, t = [], [], 0.0
+    for j, ln in enumerate(lines):
+        f = work / f"v_{i}_{j}.mp3"
+        voice, rate, pitch = voices.get(ln["speaker"], voices[NARRATOR])
+        try:
+            asyncio.run(tts(ln["text"], f, voice, rate, pitch))
+        except Exception as e:  # noqa: BLE001
+            print(f"  voix {voice} indisponible ({e}), voix du narrateur utilisée", file=sys.stderr)
+            asyncio.run(tts(ln["text"], f, VOICE, "-5%", "+0Hz"))
+        d = audio_duration(f)
+        timings.append((t, t + d))
+        t += d + GAP
+        files += [f, sil]
+    out = work / f"voice_{i}.mp3"
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    for f in files:
+        cmd += ["-i", str(f)]
+    chain = "".join(f"[{k}:a]aresample=44100,aformat=channel_layouts=stereo[a{k}];" for k in range(len(files)))
+    chain += "".join(f"[a{k}]" for k in range(len(files))) + f"concat=n={len(files)}:v=0:a=1[out]"
+    cmd += ["-filter_complex", chain, "-map", "[out]", "-c:a", "libmp3lame", "-b:a", "128k", str(out)]
+    subprocess.run(cmd, check=True)
+    return out, timings, audio_duration(out)
 
 
 def load_font(size):
@@ -286,18 +467,26 @@ def chunk_text(text, max_words=7):
             chunks.append(" ".join(cur))
             cur = []
     if cur:
-        chunks.append(" ".join(cur))
+        if len(cur) == 1 and chunks:  # un mot isolé est rattaché au morceau précédent
+            chunks[-1] += " " + cur[0]
+        else:
+            chunks.append(" ".join(cur))
     return chunks
 
 
-def subtitle_png(text, path):
+def subtitle_png(text, path, speaker=None):
     size = 66
     font = load_font(size)
     img = Image.new("RGBA", (W, SUB_H), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     lines = wrap(d, text, font, W - 140)
-    block = len(lines) * (size + 14)
-    draw_lines(d, lines, font, size, max(0, (SUB_H - block) // 2))
+    label_h = 62 if speaker else 0
+    block = label_h + len(lines) * (size + 14)
+    y = max(0, (SUB_H - block) // 2)
+    if speaker:
+        draw_lines(d, [speaker.upper()], load_font(44), 44, y, fill="#cccccc", stroke=5)
+        y += label_h
+    draw_lines(d, lines, font, size, y)
     img.save(path)
 
 
@@ -320,25 +509,55 @@ def endcard_png(dilemma, path):
 # --------------------------------------------------------------------------
 # 4. Montage
 # --------------------------------------------------------------------------
-def build_clip(img, audio, overlays, total, out, idx):
-    """overlays : liste de (png, début, fin, y). Zoom lent alterné entrant / sortant."""
-    frames = int(total * FPS) + 1
-    z = "min(1+0.0007*on,1.3)" if idx % 2 == 0 else "max(1.3-0.0007*on,1)"
-    parts = [
-        f"[0:v]scale=1620:2880,zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-        f":d={frames}:s={W}x{H}:fps={FPS}[v0]"
-    ]
-    for k, (_, a, b, y) in enumerate(overlays):
-        parts.append(f"[v{k}][{k + 1}:v]overlay=x=0:y={y}:enable='between(t,{a:.2f},{b:.2f})'[v{k + 1}]")
-    parts.append(f"[v{len(overlays)}]format=yuv420p[vout]")
+def build_clip(imgs, audio, overlays, total, out, idx, mood="calm"):
+    """imgs : 1 ou 2 images. Avec 2 images, fondu entre elles au milieu de la scène.
+    Effet « motion comic » : zoom alterné, travelling, tremblement selon l'ambiance, grain,
+    vignettage, fondu d'entrée (flash blanc pour l'action)."""
+    n = len(imgs)
+    amp = {"calm": 0, "tense": 6, "action": 14}.get(mood, 0)
+    rate = {"calm": 0.0007, "tense": 0.0009, "action": 0.0012}.get(mood, 0.0007)
+    base = 1.12  # marge de cadrage pour pouvoir déplacer la caméra
+    xf = 0.5
 
-    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(img)]
+    def motion(k, length, label):
+        frames = int(length * FPS) + 1
+        j = idx + k
+        z = f"min({base}+{rate}*on,1.4)" if j % 2 == 0 else f"max(1.4-{rate}*on,{base})"
+        drift = 0.5 if j % 3 == 0 else -0.5  # travelling latéral lent
+        sx = f"+{amp}*sin(on*1.9)" if amp else f"+{drift}*(on-{frames // 2})"
+        sy = f"+{amp}*cos(on*2.3)" if amp else ""
+        return (
+            f"[{k}:v]scale=1620:2880,zoompan=z='{z}':x='iw/2-(iw/zoom/2){sx}':y='ih/2-(ih/zoom/2){sy}'"
+            f":d={frames}:s={W}x{H}:fps={FPS},noise=alls=12:allf=t,vignette=PI/5[{label}]"
+        )
+
+    if n == 1:
+        parts = [motion(0, total, "v0")]
+    else:
+        half = total / 2 + xf / 2
+        trans = {"calm": "fade", "tense": "dissolve", "action": "wipeleft"}.get(mood, "fade")
+        parts = [
+            motion(0, half, "m0"),
+            motion(1, half, "m1"),
+            f"[m0][m1]xfade=transition={trans}:duration={xf}:offset={half - xf:.2f}[v0]",
+        ]
+    for k, (_, a, b, y) in enumerate(overlays):
+        parts.append(f"[v{k}][{n + k}:v]overlay=x=0:y={y}:enable='between(t,{a:.2f},{b:.2f})'[v{k + 1}]")
+    color, dur_in = ("white", 0.12) if mood == "action" else ("black", 0.25)
+    parts.append(
+        f"[v{len(overlays)}]fade=t=in:st=0:d={dur_in}:color={color},"
+        f"fade=t=out:st={max(total - 0.25, 0):.2f}:d=0.25,format=yuv420p[vout]"
+    )
+
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    for im in imgs:
+        cmd += ["-i", str(im)]
     for png, *_ in overlays:
         cmd += ["-i", str(png)]
     cmd += ["-i", str(audio)]
     cmd += [
         "-filter_complex", ";".join(parts),
-        "-map", "[vout]", "-map", f"{len(overlays) + 1}:a",
+        "-map", "[vout]", "-map", f"{n + len(overlays)}:a",
         "-af", "apad", "-t", f"{total:.2f}",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-r", str(FPS),
         "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
@@ -347,57 +566,69 @@ def build_clip(img, audio, overlays, total, out, idx):
     subprocess.run(cmd, check=True)
 
 
+def gen_image(prompt, seed, work, name, seen):
+    """Génère une image, refuse un doublon exact, la prépare pour la vidéo."""
+    raw, img = work / f"raw_{name}.jpg", work / f"img_{name}.png"
+    for tries in range(3):
+        make_image(prompt, seed + tries * 1000, raw)
+        digest = hashlib.md5(raw.read_bytes()).hexdigest()
+        if digest not in seen:
+            break
+        print("  image identique à une précédente, nouvel essai", file=sys.stderr)
+    else:
+        raise RuntimeError(
+            "Le service d'images renvoie toujours la même image (image d'erreur ou de limite ?). "
+            "Regarde le fichier output/work_*/raw_0_0.jpg dans l'artifact."
+        )
+    seen.add(digest)
+    prepare_image(raw, img)
+    return img
+
+
 def render(story, work, final, seed):
     work.mkdir(parents=True, exist_ok=True)
-    sheet = story["character_sheet"]
+    voices = assign_voices(story)
+    chars = {c["name"]: c for c in story["characters"]}
     scenes = story["scenes"]
     clips = []
     seen_images = set()
     for i, sc in enumerate(scenes):
         last = i == len(scenes) - 1
-        print(f"  scène {i + 1}/{len(scenes)}")
-        raw, img = work / f"raw_{i}.jpg", work / f"img_{i}.png"
-        # La scène passe en premier : si le service coupe un prompt trop long, c'est le style qui saute.
-        prompt = f"{sc['image_prompt']}. Characters: {sheet}. {STYLE}"
-        for tries in range(3):
-            make_image(prompt, seed + i + tries * 1000, raw)
-            digest = hashlib.md5(raw.read_bytes()).hexdigest()
-            if digest not in seen_images:
-                break
-            print("  image identique à une précédente, nouvel essai", file=sys.stderr)
-        else:
-            raise RuntimeError(
-                "Le service d'images renvoie toujours la même image (image d'erreur ou de limite ?). "
-                "Regarde le fichier output/work_*/raw_0.jpg dans l'artifact."
-            )
-        seen_images.add(digest)
-        to_manga_bw(raw, img)
+        print(f"  scène {i + 1}/{len(scenes)} ({sc['mood']}, plan {sc['shot']})")
+        present = sc["present"] or sorted({ln["speaker"] for ln in sc["lines"] if ln["speaker"] in chars})
+        looks = " and ".join(chars[n]["look"] for n in present if n in chars)
+        imgs = []
+        for n in range(IMAGES_PER_SCENE):
+            shot = sc["shot"] if n == 0 else SHOT_NEXT[sc["shot"]]
+            text = sc["image_prompt"] if n == 0 else sc["image_prompt_2"]
+            # La scène passe en premier : si le service coupe un prompt trop long, c'est le style qui saute.
+            chars_part = f" Characters: {looks}." if looks else ""
+            prompt = f"{SHOTS[shot]}. {text}.{chars_part} {STYLE}"
+            imgs.append(gen_image(prompt, seed + i + n * 50, work, f"{i}_{n}", seen_images))
 
-        audio = work / f"voice_{i}.mp3"
-        asyncio.run(tts(sc["narration"], audio))
-        dur = audio_duration(audio)
-        total = dur + (5.0 if last else 0.5)
+        audio, timings, dur = build_scene_audio(sc["lines"], voices, work, i)
+        total = dur + (5.0 if last else 0.2)
 
         overlays = []
-        chunks = chunk_text(sc["narration"])
-        weights = [len(c) for c in chunks]
-        t = 0.0
-        for j, c in enumerate(chunks):
-            start = t
-            t += dur * weights[j] / sum(weights)
-            end = t if j < len(chunks) - 1 else dur + 0.4
-            png = work / f"sub_{i}_{j}.png"
-            subtitle_png(c, png)
-            overlays.append((png, start, end, SUB_Y))
+        for j, (ln, (t0, t1)) in enumerate(zip(sc["lines"], timings)):
+            chunks = chunk_text(ln["text"])
+            weights = [len(c) for c in chunks]
+            t = t0
+            for k, c in enumerate(chunks):
+                start = t
+                t += (t1 - t0) * weights[k] / sum(weights)
+                end = t if k < len(chunks) - 1 else t1 + 0.25
+                png = work / f"sub_{i}_{j}_{k}.png"
+                subtitle_png(c, png, None if ln["speaker"] == NARRATOR else ln["speaker"])
+                overlays.append((png, start, end, SUB_Y))
         if last:
             png = work / "endcard.png"
             endcard_png(story["dilemma"], png)
-            overlays.append((png, dur + 0.5, total, 0))
+            overlays.append((png, dur + 0.3, total, 0))
 
         clip = work / f"clip_{i}.mp4"
-        build_clip(img, audio, overlays, total, clip, i)
+        build_clip(imgs, audio, overlays, total, clip, i, sc["mood"])
         clips.append(clip)
-        time.sleep(2)
 
     lst = work / "list.txt"
     lst.write_text("".join(f"file '{c.name}'\n" for c in clips))
