@@ -4,6 +4,7 @@ Pipeline : Gemini (scénario) -> Pollinations (images) -> edge-tts (voix)
            -> FFmpeg (montage vertical 9:16) -> Telegram (envoi).
 """
 import asyncio
+import hashlib
 import json
 import os
 import random
@@ -31,6 +32,7 @@ GEMINI_MODELS = [
     ).split(",")
     if m.strip()
 ]
+POLLINATIONS_API_KEY = os.environ.get("POLLINATIONS_API_KEY", "")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 VIDEOS_PER_RUN = int(os.environ.get("VIDEOS_PER_RUN", "3"))
@@ -190,11 +192,18 @@ _last_image_call = 0.0
 
 def make_image(prompt, seed, path):
     global _last_image_call
-    url = "https://image.pollinations.ai/prompt/" + urllib.parse.quote(prompt)
-    params = {"width": 768, "height": 1344, "seed": seed, "nologo": "true", "model": "flux"}
+    params = {"width": 768, "height": 1344, "seed": seed, "model": "flux"}
+    if POLLINATIONS_API_KEY:
+        url = "https://gen.pollinations.ai/image/" + urllib.parse.quote(prompt)
+        params["key"] = POLLINATIONS_API_KEY
+        pause = 2
+    else:
+        # Ancien accès sans clé : limité (~1 requête / 15 s) et peut répondre 402.
+        url = "https://image.pollinations.ai/prompt/" + urllib.parse.quote(prompt)
+        params["nologo"] = "true"
+        pause = 16
     for attempt in range(5):
-        # Le palier anonyme de Pollinations autorise ~1 requête toutes les 15 s : on s'y plie.
-        wait = 16 - (time.time() - _last_image_call)
+        wait = pause - (time.time() - _last_image_call)
         if wait > 0:
             time.sleep(wait)
         _last_image_call = time.time()
@@ -203,7 +212,13 @@ def make_image(prompt, seed, path):
             if r.status_code == 200 and r.headers.get("content-type", "").startswith("image"):
                 path.write_bytes(r.content)
                 return
-            print(f"  image : statut {r.status_code}, nouvel essai", file=sys.stderr)
+            msg = f"statut {r.status_code} {r.text[:200]!r}"
+            if r.status_code in (401, 402, 403):
+                raise RuntimeError(
+                    f"Pollinations refuse la requête ({msg}). Crée une clé gratuite sur "
+                    "enter.pollinations.ai et ajoute-la dans le secret POLLINATIONS_API_KEY."
+                )
+            print(f"  image : {msg}, nouvel essai", file=sys.stderr)
         except requests.RequestException as e:
             print(f"  image : {e}, nouvel essai", file=sys.stderr)
         time.sleep(10 * (attempt + 1))
@@ -337,11 +352,25 @@ def render(story, work, final, seed):
     sheet = story["character_sheet"]
     scenes = story["scenes"]
     clips = []
+    seen_images = set()
     for i, sc in enumerate(scenes):
         last = i == len(scenes) - 1
         print(f"  scène {i + 1}/{len(scenes)}")
         raw, img = work / f"raw_{i}.jpg", work / f"img_{i}.png"
-        make_image(f"{STYLE}. Characters: {sheet}. Scene: {sc['image_prompt']}", seed, raw)
+        # La scène passe en premier : si le service coupe un prompt trop long, c'est le style qui saute.
+        prompt = f"{sc['image_prompt']}. Characters: {sheet}. {STYLE}"
+        for tries in range(3):
+            make_image(prompt, seed + i + tries * 1000, raw)
+            digest = hashlib.md5(raw.read_bytes()).hexdigest()
+            if digest not in seen_images:
+                break
+            print("  image identique à une précédente, nouvel essai", file=sys.stderr)
+        else:
+            raise RuntimeError(
+                "Le service d'images renvoie toujours la même image (image d'erreur ou de limite ?). "
+                "Regarde le fichier output/work_*/raw_0.jpg dans l'artifact."
+            )
+        seen_images.add(digest)
         to_manga_bw(raw, img)
 
         audio = work / f"voice_{i}.mp3"
