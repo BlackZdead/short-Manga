@@ -1,0 +1,51 @@
+name: Shorts quotidiens
+
+on:
+  schedule:
+    - cron: "0 5 * * *" # tous les jours à 05:00 UTC (06:00 en hiver en Belgique)
+  workflow_dispatch: # permet de le lancer à la main pour tester
+
+permissions:
+  contents: write # nécessaire pour sauvegarder history.json
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Installer FFmpeg et les polices
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Installer les dépendances Python
+        run: pip install -r requirements.txt
+
+      - name: Générer les shorts
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python main.py
+
+      - name: Garder les vidéos 7 jours (secours si Telegram échoue)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shorts
+          path: output/*.mp4
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Sauvegarder l'historique des histoires
+        if: always()
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@users.noreply.github.com"
+          git add history.json 2>/dev/null || true
+          git diff --cached --quiet || (git commit -m "Mise à jour de l'historique" && git push)
