@@ -22,7 +22,15 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 # Configuration (tout se change par variables d'environnement)
 # --------------------------------------------------------------------------
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+# Plusieurs modèles séparés par des virgules : le script passe au suivant si l'un est introuvable (404)
+# ou si son quota gratuit est épuisé (429).
+GEMINI_MODELS = [
+    m.strip()
+    for m in os.environ.get(
+        "GEMINI_MODEL", "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite"
+    ).split(",")
+    if m.strip()
+]
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 VIDEOS_PER_RUN = int(os.environ.get("VIDEOS_PER_RUN", "3"))
@@ -114,23 +122,34 @@ FONT_CANDIDATES = [
 # 1. Scénario (LLM)
 # --------------------------------------------------------------------------
 def ask_llm(prompt):
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 1.1, "responseMimeType": "application/json"},
     }
-    last = None
-    for attempt in range(3):
-        try:
-            r = requests.post(url, headers={"x-goog-api-key": GEMINI_API_KEY}, json=body, timeout=120)
-            r.raise_for_status()
-            text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-            data = json.loads(text)
-            return data[0] if isinstance(data, list) else data
-        except Exception as e:  # noqa: BLE001
-            last = e
-            time.sleep(5 * (attempt + 1))
-    raise RuntimeError(f"Gemini a échoué : {last}")
+    errors = []
+    for model in GEMINI_MODELS:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        for attempt in range(3):
+            try:
+                r = requests.post(url, headers={"x-goog-api-key": GEMINI_API_KEY}, json=body, timeout=120)
+                if r.status_code == 404:
+                    errors.append(f"{model} : introuvable (404)")
+                    break  # modèle suivant
+                if r.status_code == 429:
+                    errors.append(f"{model} : quota atteint (429)")
+                    time.sleep(20 * (attempt + 1))
+                    continue
+                if not r.ok:
+                    errors.append(f"{model} : erreur {r.status_code} {r.text[:300]}")
+                    break
+                text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+                data = json.loads(text)
+                print(f"  modèle utilisé : {model}")
+                return data[0] if isinstance(data, list) else data
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"{model} : {e}")
+                time.sleep(5 * (attempt + 1))
+    raise RuntimeError("Gemini a échoué : " + " | ".join(errors[-6:]))
 
 
 def story_is_valid(s):
