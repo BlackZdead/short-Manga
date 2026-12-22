@@ -29,6 +29,14 @@ jobs:
       - name: Générer les shorts
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
+          # IA de secours si Gemini n'a plus de quota (Groq, Mistral...) : LLM_* d'abord, puis LLM2_*.
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
+          LLM2_API_KEY: ${{ secrets.LLM2_API_KEY }}
+          LLM2_BASE_URL: ${{ vars.LLM2_BASE_URL }}
+          LLM2_MODEL: ${{ vars.LLM2_MODEL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python main.py
